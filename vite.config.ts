@@ -19,4 +19,15 @@ export default defineConfig({
             },
         },
     },
+    build: {
+        rollupOptions: {
+            output: {
+                manualChunks: {
+                    'react-vendor': ['react', 'react-dom', 'react-router-dom'],
+                    'motion': ['framer-motion'],
+                    'ui-libs': ['@dnd-kit/core', '@dnd-kit/utilities', '@floating-ui/react'],
+                },
+            },
+        },
+    },
 })

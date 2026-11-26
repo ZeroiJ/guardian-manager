@@ -353,6 +353,29 @@ app.get("/api/profile", async (c: any) => {
 
   const destinyMembership = membershipsData.Response.destinyMemberships[0];
   const { membershipType, membershipId } = destinyMembership;
+
+  // --- Cache: serve a recent merged profile from KV instead of 2 fresh Bungie
+  // fetches on every page load.
+  const profileCacheKey = `profile_cache_${membershipId}`;
+  const profileCacheTtlMs = 5 * 60 * 1000;
+  try {
+    const cached = await c.env.guardian_kv.get(profileCacheKey);
+    if (cached) {
+      const cachedProfile = JSON.parse(cached);
+      if (Date.now() - cachedProfile.ts < profileCacheTtlMs) {
+        console.log(`[Profile API] Serving cached profile for ${membershipId}`);
+        return new Response(JSON.stringify(cachedProfile.profile), {
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+          },
+        });
+      }
+    }
+  } catch (e) {
+    console.warn("[Profile API] KV cache read failed:", e);
+  }
+
   console.log(
     `[Profile API] Using membership: Type=${membershipType}, ID=${membershipId}`,
   );
@@ -411,6 +434,17 @@ app.get("/api/profile", async (c: any) => {
     coreData.Response.itemComponents = itemData.Response.itemComponents;
   }
 
+  // Store the merged profile in KV for the next load (fire-and-forget, 5 min TTL).
+  try {
+    await c.env.guardian_kv.put(
+      profileCacheKey,
+      JSON.stringify({ ts: Date.now(), profile: coreData }),
+      { expirationTtl: 3600 },
+    );
+  } catch (e) {
+    console.warn("[Profile API] KV cache write failed:", e);
+  }
+
   // Return the merged object. Client still expects the Bungie envelope { Response: ... }
   return new Response(JSON.stringify(coreData), {
     headers: {
@@ -453,10 +487,16 @@ app.get("/api/manifest/definitions/:table", async (c: any) => {
 
   const response = await fetch(fullUrl);
 
+  if (!response.ok) {
+    return c.text(`Failed to fetch manifest table: ${response.status}`, response.status as any);
+  }
+
+  // Align browser & edge TTL with /api/manifest/version (1h KV cache) because
+  // the table URL is unversioned and clients persist tables in IndexedDB.
   return new Response(response.body, {
     headers: {
       "Content-Type": "application/json",
-      "Cache-Control": "public, max-age=86400",
+      "Cache-Control": "public, max-age=3600, s-maxage=3600",
     },
   });
 });
@@ -473,9 +513,10 @@ app.get("/api/image", async (c: any) => {
   const response = await fetch(targetUrl);
 
   return new Response(response.body, {
+    status: response.status,
     headers: {
       "Content-Type": response.headers.get("Content-Type") || "image/jpeg",
-      "Cache-Control": "public, max-age=31536000, immutable",
+      "Cache-Control": response.ok ? "public, max-age=86400" : "no-store",
       "Access-Control-Allow-Origin": "*",
     },
   });
@@ -887,33 +928,35 @@ app.post("/api/sync/export", async (c: any) => {
   try {
     let syncedLoadouts = 0;
     let syncedSettings = false;
+    const statements: any[] = [];
 
     // Sync loadouts
     if (body.loadouts && Array.isArray(body.loadouts)) {
       for (const loadout of body.loadouts) {
         const now = Date.now();
-        await db
-          .prepare(
-            `INSERT INTO loadouts (id, membership_id, name, class_type, data, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               class_type = excluded.class_type,
-               data = excluded.data,
-               updated_at = excluded.updated_at,
-               deleted = excluded.deleted`
-          )
-          .bind(
-            loadout.id,
-            membershipId,
-            loadout.name || "Unnamed",
-            loadout.classType ?? -1,
-            JSON.stringify(loadout.data || {}),
-            loadout.createdAt || now,
-            now,
-            loadout.deleted ? 1 : 0
-          )
-          .run();
+        statements.push(
+          db
+            .prepare(
+              `INSERT INTO loadouts (id, membership_id, name, class_type, data, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 class_type = excluded.class_type,
+                 data = excluded.data,
+                 updated_at = excluded.updated_at,
+                 deleted = excluded.deleted`
+            )
+            .bind(
+              loadout.id,
+              membershipId,
+              loadout.name || "Unnamed",
+              loadout.classType ?? -1,
+              JSON.stringify(loadout.data || {}),
+              loadout.createdAt || now,
+              now,
+              loadout.deleted ? 1 : 0
+            )
+        );
         syncedLoadouts++;
       }
     }
@@ -921,20 +964,20 @@ app.post("/api/sync/export", async (c: any) => {
     // Sync settings
     if (body.settings) {
       const now = Date.now();
-      await db
-        .prepare(
-          `INSERT INTO settings (membership_id, data, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(membership_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`
-        )
-        .bind(membershipId, JSON.stringify(body.settings.data || body.settings), now)
-        .run();
+      statements.push(
+        db
+          .prepare(
+            `INSERT INTO settings (membership_id, data, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(membership_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`
+          )
+          .bind(membershipId, JSON.stringify(body.settings.data || body.settings), now)
+      );
       syncedSettings = true;
     }
 
-    // Sync tags/notes (merge with existing)
+    // Sync tags/notes (read first so merge happens before building the batched write)
     if (body.tags || body.notes) {
-      // Read existing
       const existing = await db
         .prepare("SELECT tags, notes FROM UserMetadata WHERE bungieMembershipId = ?")
         .bind(membershipId)
@@ -964,16 +1007,22 @@ app.post("/api/sync/export", async (c: any) => {
       }
 
       if (!existing) {
-        await db
-          .prepare("INSERT INTO UserMetadata (bungieMembershipId, tags, notes) VALUES (?, ?, ?)")
-          .bind(membershipId, JSON.stringify(currentTags), JSON.stringify(currentNotes))
-          .run();
+        statements.push(
+          db
+            .prepare("INSERT INTO UserMetadata (bungieMembershipId, tags, notes) VALUES (?, ?, ?)")
+            .bind(membershipId, JSON.stringify(currentTags), JSON.stringify(currentNotes))
+        );
       } else {
-        await db
-          .prepare("UPDATE UserMetadata SET tags = ?, notes = ?, updatedAt = CURRENT_TIMESTAMP WHERE bungieMembershipId = ?")
-          .bind(JSON.stringify(currentTags), JSON.stringify(currentNotes), membershipId)
-          .run();
+        statements.push(
+          db
+            .prepare("UPDATE UserMetadata SET tags = ?, notes = ?, updatedAt = CURRENT_TIMESTAMP WHERE bungieMembershipId = ?")
+            .bind(JSON.stringify(currentTags), JSON.stringify(currentNotes), membershipId)
+        );
       }
+    }
+
+    if (statements.length > 0) {
+      await db.batch(statements);
     }
 
     return c.json({ success: true, syncedLoadouts, syncedSettings });
@@ -1002,54 +1051,74 @@ app.post("/api/sync/full", async (c: any) => {
   const db = c.env.guardian_db;
 
   try {
-    // Phase 1: Export client changes (if any)
+    // Phase 1: Batch export client changes (if any) so D1 sees a single query
+    const writeStatements: any[] = [];
     if (body.loadouts && Array.isArray(body.loadouts)) {
       for (const loadout of body.loadouts) {
         const now = Date.now();
-        await db
-          .prepare(
-            `INSERT INTO loadouts (id, membership_id, name, class_type, data, created_at, updated_at, deleted)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(id) DO UPDATE SET
-               name = excluded.name,
-               class_type = excluded.class_type,
-               data = excluded.data,
-               updated_at = CASE WHEN excluded.updated_at > loadouts.updated_at THEN excluded.updated_at ELSE loadouts.updated_at END,
-               deleted = excluded.deleted`
-          )
-          .bind(
-            loadout.id,
-            membershipId,
-            loadout.name || "Unnamed",
-            loadout.classType ?? -1,
-            JSON.stringify(loadout.data || {}),
-            loadout.createdAt || now,
-            loadout.updatedAt || now,
-            loadout.deleted ? 1 : 0
-          )
-          .run();
+        writeStatements.push(
+          db
+            .prepare(
+              `INSERT INTO loadouts (id, membership_id, name, class_type, data, created_at, updated_at, deleted)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(id) DO UPDATE SET
+                 name = excluded.name,
+                 class_type = excluded.class_type,
+                 data = excluded.data,
+                 updated_at = CASE WHEN excluded.updated_at > loadouts.updated_at THEN excluded.updated_at ELSE loadouts.updated_at END,
+                 deleted = excluded.deleted`
+            )
+            .bind(
+              loadout.id,
+              membershipId,
+              loadout.name || "Unnamed",
+              loadout.classType ?? -1,
+              JSON.stringify(loadout.data || {}),
+              loadout.createdAt || now,
+              loadout.updatedAt || now,
+              loadout.deleted ? 1 : 0
+            )
+        );
       }
     }
 
     if (body.settings) {
       const now = Date.now();
-      await db
-        .prepare(
-          `INSERT INTO settings (membership_id, data, updated_at)
-           VALUES (?, ?, ?)
-           ON CONFLICT(membership_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`
-        )
-        .bind(membershipId, JSON.stringify(body.settings.data || body.settings), now)
-        .run();
+      writeStatements.push(
+        db
+          .prepare(
+            `INSERT INTO settings (membership_id, data, updated_at)
+             VALUES (?, ?, ?)
+             ON CONFLICT(membership_id) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at`
+          )
+          .bind(membershipId, JSON.stringify(body.settings.data || body.settings), now)
+      );
     }
 
-    // Phase 2: Return all server data (full import)
-    const loadoutsResult = await db
-      .prepare(
-        "SELECT id, name, class_type, data, created_at, updated_at, deleted FROM loadouts WHERE membership_id = ? ORDER BY updated_at DESC"
-      )
-      .bind(membershipId)
-      .all();
+    if (writeStatements.length > 0) {
+      await db.batch(writeStatements);
+    }
+
+    // Phase 2: Batch all server reads + sync_tokens upsert into one D1 query
+    const newSyncToken = Date.now();
+    const [loadoutsResult, settingsResult, metadataResult] = await db.batch([
+      db
+        .prepare(
+          "SELECT id, name, class_type, data, created_at, updated_at, deleted FROM loadouts WHERE membership_id = ? ORDER BY updated_at DESC"
+        )
+        .bind(membershipId),
+      db
+        .prepare("SELECT data, updated_at FROM settings WHERE membership_id = ?")
+        .bind(membershipId),
+      db
+        .prepare("SELECT tags, notes FROM UserMetadata WHERE bungieMembershipId = ?")
+        .bind(membershipId),
+      db
+        .prepare(
+          "INSERT INTO sync_tokens (membership_id, last_sync_token, updated_at) VALUES (?, ?, ?) ON CONFLICT(membership_id) DO UPDATE SET last_sync_token = ?, updated_at = ?"
+        )
+        .bind(membershipId, newSyncToken, newSyncToken, newSyncToken, newSyncToken),
+    ]);
 
     const loadouts = (loadoutsResult.results || []).map((row: any) => ({
       id: row.id,
@@ -1062,11 +1131,7 @@ app.post("/api/sync/full", async (c: any) => {
     }));
 
     let settings = null;
-    const settingsRow = await db
-      .prepare("SELECT data, updated_at FROM settings WHERE membership_id = ?")
-      .bind(membershipId)
-      .first();
-
+    const settingsRow = settingsResult.results?.[0] as any;
     if (settingsRow) {
       settings = {
         data: JSON.parse((settingsRow.data as string) || "{}"),
@@ -1076,23 +1141,11 @@ app.post("/api/sync/full", async (c: any) => {
 
     let tags: Record<string, string> = {};
     let notes: Record<string, string> = {};
-    const metadataRow = await db
-      .prepare("SELECT tags, notes FROM UserMetadata WHERE bungieMembershipId = ?")
-      .bind(membershipId)
-      .first();
-
+    const metadataRow = metadataResult.results?.[0] as any;
     if (metadataRow) {
       tags = JSON.parse((metadataRow.tags as string) || "{}");
       notes = JSON.parse((metadataRow.notes as string) || "{}");
     }
-
-    const newSyncToken = Date.now();
-    await db
-      .prepare(
-        "INSERT INTO sync_tokens (membership_id, last_sync_token, updated_at) VALUES (?, ?, ?) ON CONFLICT(membership_id) DO UPDATE SET last_sync_token = ?, updated_at = ?"
-      )
-      .bind(membershipId, newSyncToken, newSyncToken, newSyncToken, newSyncToken)
-      .run();
 
     return c.json({ loadouts, settings, tags, notes, newSyncToken });
   } catch (err: any) {
@@ -1104,6 +1157,73 @@ app.post("/api/sync/full", async (c: any) => {
 // ============================================================================
 // VENDORS
 // ============================================================================
+
+const VENDOR_CACHE_TTL_SECS = 180; // 3 minutes
+
+function hasAuthSession(c: any): boolean {
+  const authCookie = getCookie(c, "bungie_auth");
+  if (!authCookie) return false;
+  try {
+    const session = JSON.parse(authCookie);
+    return Boolean(session?.t || session?.access_token || session?.r || session?.refresh_token);
+  } catch {
+    return false;
+  }
+}
+
+async function cachedVendorFetch(
+  c: any,
+  url: string,
+  cacheKey: string,
+  logLabel: string,
+): Promise<Response> {
+  if (!hasAuthSession(c)) {
+    return c.text("Unauthorized", 401);
+  }
+
+  try {
+    const cached = await c.env.guardian_kv?.get(cacheKey);
+    if (cached) {
+      console.log(`${logLabel} Serving cached response for ${cacheKey}`);
+      return new Response(cached, {
+        headers: {
+          "Content-Type": "application/json",
+          "Cache-Control": `private, max-age=${VENDOR_CACHE_TTL_SECS}`,
+        },
+      });
+    }
+  } catch (e) {
+    console.warn(`${logLabel} KV cache read failed:`, e);
+  }
+
+  const response = await authenticatedBungieFetch(c, url, { method: "GET" });
+
+  if (!response.ok) {
+    const errorText = await response.text();
+    console.error(`${logLabel} Bungie API error ${response.status}: ${errorText}`);
+    return c.text(errorText, response.status as any);
+  }
+
+  const data = await response.text();
+
+  try {
+    const parsed = JSON.parse(data);
+    if (parsed?.ErrorCode === 1) {
+      await c.env.guardian_kv?.put(cacheKey, data, {
+        expirationTtl: VENDOR_CACHE_TTL_SECS,
+      });
+    }
+  } catch (e) {
+    console.warn(`${logLabel} KV cache write skipped/failed:`, e);
+  }
+
+  return new Response(data, {
+    headers: {
+      "Content-Type": "application/json",
+      "Cache-Control": `private, max-age=${VENDOR_CACHE_TTL_SECS}`,
+    },
+  });
+}
 
 /**
  * GET /api/vendors?membershipType=X&membershipId=Y&characterId=Z
@@ -1124,25 +1244,10 @@ app.get("/api/vendors", async (c: any) => {
 
     const components = "400,401,402";
     const url = `https://www.bungie.net/Platform/Destiny2/${membershipType}/Profile/${membershipId}/Character/${characterId}/Vendors/?components=${components}`;
+    const cacheKey = `vendors_cache_${membershipType}_${membershipId}_${characterId}`;
 
     console.log(`[Vendors] Fetching all vendors for character ${characterId}`);
-
-    const response = await authenticatedBungieFetch(c, url, { method: "GET" });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`[Vendors] Bungie API error ${response.status}: ${errorText}`);
-      return c.text(errorText, response.status as any);
-    }
-
-    // Stream raw Bungie response to client (client unwraps envelope)
-    const data = await response.text();
-    return new Response(data, {
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-      },
-    });
+    return await cachedVendorFetch(c, url, cacheKey, "[Vendors]");
   } catch (err: any) {
     if (err instanceof AuthError) return c.text(err.message, 401);
     console.error("[Vendors] Unexpected error:", err);
@@ -1170,24 +1275,10 @@ app.get("/api/vendors/:vendorHash", async (c: any) => {
 
     const components = "400,401,402,300,302,304,305,310";
     const url = `https://www.bungie.net/Platform/Destiny2/${membershipType}/Profile/${membershipId}/Character/${characterId}/Vendors/${vendorHash}/?components=${components}`;
+    const cacheKey = `vendor_cache_${membershipType}_${membershipId}_${characterId}_${vendorHash}`;
 
     console.log(`[Vendor] Fetching vendor ${vendorHash} for character ${characterId}`);
-
-    const response = await authenticatedBungieFetch(c, url, { method: "GET" });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`[Vendor] Bungie API error ${response.status}: ${errorText}`);
-      return c.text(errorText, response.status as any);
-    }
-
-    const data = await response.text();
-    return new Response(data, {
-      headers: {
-        "Content-Type": "application/json",
-        "Cache-Control": "no-store",
-      },
-    });
+    return await cachedVendorFetch(c, url, cacheKey, "[Vendor]");
   } catch (err: any) {
     if (err instanceof AuthError) return c.text(err.message, 401);
     console.error("[Vendor] Unexpected error:", err);

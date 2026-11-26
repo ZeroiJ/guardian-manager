@@ -62,6 +62,51 @@ interface InventoryState {
     toggleFarmingMode: (characterId?: string) => void;
 }
 
+async function pullSingleFromPostmaster(
+    itemInstanceId: string,
+    itemHash: number,
+    characterId: string,
+    get: () => InventoryState,
+    set: (partial: Partial<InventoryState> | ((state: InventoryState) => Partial<InventoryState>)) => void,
+): Promise<boolean> {
+    const currentItems = get().items;
+    const itemIndex = currentItems.findIndex(i => i.itemInstanceId === itemInstanceId);
+    if (itemIndex === -1) return false;
+
+    // Capture only this item so concurrent postmaster pulls don't roll back each other.
+    const previousItem = currentItems[itemIndex];
+    const def = get().manifest[itemHash];
+    const trueBucket = def?.inventory?.bucketTypeHash || 215593132;
+
+    set(state => ({
+        items: state.items.map(i =>
+            i.itemInstanceId === itemInstanceId
+                ? {
+                    ...i,
+                    bucketHash: trueBucket,
+                    instanceData: { ...i.instanceData, isEquipped: false },
+                }
+                : i
+        ),
+    }));
+
+    try {
+        const profile = get().profile;
+        const membershipType = profile?.profile?.data?.userInfo?.membershipType || 3;
+        await APIClient.pullFromPostmaster(itemHash, itemInstanceId, characterId, membershipType);
+        console.log(`[InventoryStore] Pulled from postmaster: ${itemInstanceId}`);
+        return true;
+    } catch (err) {
+        console.error('[InventoryStore] PullFromPostmaster failed, reverting:', err);
+        set(state => ({
+            items: state.items.map(i =>
+                i.itemInstanceId === itemInstanceId ? previousItem : i
+            ),
+        }));
+        return false;
+    }
+}
+
 export const useInventoryStore = create<InventoryState>((set, get) => ({
     characters: {},
     items: [],
@@ -288,32 +333,7 @@ export const useInventoryStore = create<InventoryState>((set, get) => ({
     },
 
     pullFromPostmaster: async (itemInstanceId, itemHash, characterId) => {
-        const currentItems = get().items;
-        const itemIndex = currentItems.findIndex(i => i.itemInstanceId === itemInstanceId);
-        if (itemIndex === -1) return;
-
-        const previousItems = [...currentItems];
-        const newItems = [...currentItems];
-
-        // Optimistic: move from postmaster (bucket 215593132) to character inventory
-        const def = get().manifest[itemHash];
-        const trueBucket = def?.inventory?.bucketTypeHash || 215593132;
-        newItems[itemIndex] = {
-            ...newItems[itemIndex],
-            bucketHash: trueBucket,
-            instanceData: { ...newItems[itemIndex].instanceData, isEquipped: false },
-        };
-        set({ items: newItems });
-
-        try {
-            const profile = get().profile;
-            const membershipType = profile?.profile?.data?.userInfo?.membershipType || 3;
-            await APIClient.pullFromPostmaster(itemHash, itemInstanceId, characterId, membershipType);
-            console.log(`[InventoryStore] Pulled from postmaster: ${itemInstanceId}`);
-        } catch (err) {
-            console.error('[InventoryStore] PullFromPostmaster failed, reverting:', err);
-            set({ items: previousItems });
-        }
+        await pullSingleFromPostmaster(itemInstanceId, itemHash, characterId, get, set);
     },
 
     pullAllFromPostmaster: async (characterId) => {
@@ -324,13 +344,21 @@ export const useInventoryStore = create<InventoryState>((set, get) => ({
 
         let success = 0;
         let failed = 0;
+        const CHUNK_SIZE = 8;
 
-        for (const item of postmasterItems) {
-            try {
-                await get().pullFromPostmaster(item.itemInstanceId!, item.itemHash, characterId);
-                success++;
-            } catch {
-                failed++;
+        for (let i = 0; i < postmasterItems.length; i += CHUNK_SIZE) {
+            const chunk = postmasterItems.slice(i, i + CHUNK_SIZE);
+            const results = await Promise.allSettled(
+                chunk.map(item =>
+                    pullSingleFromPostmaster(item.itemInstanceId!, item.itemHash, characterId, get, set)
+                )
+            );
+            for (const result of results) {
+                if (result.status === 'fulfilled' && result.value) {
+                    success++;
+                } else {
+                    failed++;
+                }
             }
         }
 

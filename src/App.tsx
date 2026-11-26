@@ -2,8 +2,6 @@ import { BrowserRouter as Router, Routes, Route } from 'react-router-dom';
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { ItemPopupContainer } from '@/components/inventory/ItemPopupContainer';
 import Inventory from '@/pages/Inventory';
-import Progress from '@/pages/Progress';
-import Loadouts from '@/pages/Loadouts';
 import { NotificationContainer } from '@/components/ui/NotificationToast';
 import { useClarityStore } from '@/store/clarityStore';
 import { ItemFeedPanel } from '@/components/ui/ItemFeedPanel';
@@ -13,6 +11,8 @@ import { createContext, useContext } from 'react';
 export const FeedContext = createContext<{ onOpenFeed: () => void }>({ onOpenFeed: () => {} });
 export const useFeed = () => useContext(FeedContext);
 
+const Progress = lazy(() => import('@/pages/Progress'));
+const Loadouts = lazy(() => import('@/pages/Loadouts'));
 const Organizer = lazy(() => import('@/pages/Organizer'));
 const Vendors = lazy(() => import('@/pages/Vendors'));
 const Collections = lazy(() => import('@/pages/Collections'));

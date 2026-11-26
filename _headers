@@ -1,0 +1,30 @@
+/*
+  Vite appends content hashes to asset filenames, so hashed assets are
+  immutable and safe to cache for a year.
+*/
+/assets/*.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/assets/*.css
+  Cache-Control: public, max-age=31536000, immutable
+
+/*
+  HTML revalidates every load so the manifest version check runs each time.
+*/
+/
+  Cache-Control: no-cache, must-revalidate
+
+/index.html
+  Cache-Control: no-cache, must-revalidate
+
+/favicon.ico
+  Cache-Control: public, max-age=86400
+
+/site.webmanifest
+  Cache-Control: public, max-age=86400
+
+/*
+  Manifest definition tables are the largest endpoint payloads.
+*/
+/api/manifest/definitions/*
+  Cache-Control: public, max-age=86400, s-maxage=86400
